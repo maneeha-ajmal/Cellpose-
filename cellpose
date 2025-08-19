@@ -1,0 +1,303 @@
+import os, cv2, numpy as np, pandas as pd
+from tqdm import tqdm
+from skimage.measure import regionprops_table, label, perimeter
+from skimage.morphology import remove_small_objects
+from skimage.color import label2rgb
+from time import time
+
+# -------------------- PATHS --------------------
+INPUT_VIDEO = r"C:\Users\PMLS\Desktop\PROJECT\video\overlay_output_final26.avi"
+INPUT_DIR = None  # Disable directory input since we're using the video
+OUT_DIR     = r"C:\Users\PMLS\Desktop\PROJECT\data"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# ------------------ PARAMETERS -----------------
+# SAM vs v3 will be chosen automatically below.
+MODEL_TYPE_SAM = 'cyto'    # SAM models: 'cyto' or 'nuclei'
+MODEL_TYPE_V3  = 'cyto2'   # v3 models: 'cyto3', 'cyto2', 'nuclei'
+
+CHANNELS    = [0, 0]       # grayscale
+DIAMETER    = None         # set if you know approx cell diameter in px
+FLOW_THRESH = 0.4
+MASK_THRESH = 0.0
+INVERT      = False
+
+# object filtering / classification thresholds
+MIN_OBJ_AREA     = 20      # remove tiny specks
+CIRCULARITY_MIN  = 0.75    # 4πA/P^2, 1.0 is a perfect circle
+FRAGMENT_MAX_AREA= 100     # <= this → fragment
+FIX_MARGIN       = 0.10    # fraction around mid for "fixed" class window
+INTENSITY_DELTA  = 0.15    # ≥15% change vs pre-fix mean → dead-state cue
+
+# video options
+FPS = 10
+
+# ----------------- IMPORT MODELS ----------------
+use_sam = False
+CellposeSAM = None
+cp_models = None
+
+try:
+    from cellpose_sam import CellposeSAM
+    use_sam = True
+except Exception:
+    try:
+        from cellpose import models
+        use_sam = False
+    except Exception as e:
+        raise RuntimeError(
+            "Neither Cellpose-SAM nor Cellpose v3 is available.\n"
+            "Install either:\n"
+            "  pip install cellpose==3.0.8   (v3), or\n"
+            "  pip install cellpose==4.0.6 and install Cellpose-SAM repo (v4 SAM)."
+        )
+
+# -------------------- HELPERS -------------------
+def read_frames(video_path=None, img_dir=None):
+    frames = []
+    if video_path:
+        cap = cv2.VideoCapture(video_path)
+        ok, f = cap.read()
+        while ok:
+            frames.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+            ok, f = cap.read()
+        cap.release()
+    else:
+        files = sorted([f for f in os.listdir(img_dir) if f.lower().endswith(('.png','.jpg','.tif','.tiff','.jpeg'))])
+        for f in files:
+            img = cv2.imread(os.path.join(img_dir, f), cv2.IMREAD_COLOR)
+            frames.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    return frames
+
+def circularity(area, perim):
+    if perim <= 0: return 0.0
+    return 4*np.pi*area/(perim*perim)
+
+def compute_props(mask, gray):
+    props = regionprops_table(mask, intensity_image=gray,
+                              properties=('label','area','eccentricity','solidity',
+                                          'bbox','centroid','mean_intensity','perimeter'))
+    df = pd.DataFrame(props)
+    if 'perimeter' not in df.columns:
+        # safety for older scikit-image builds
+        per = []
+        lab = label(mask>0)
+        for L in df['label']:
+            per.append(perimeter((lab==L), neighbourhood=8))
+        df['perimeter'] = per
+    df['circularity'] = [circularity(a,p) for a,p in zip(df['area'], df['perimeter'])]
+    return df
+
+def colorize_classes(cls_mask):
+    # 0 bg, 1 seed(before), 2 fixed(mid), 3 dead(after), 4 fragment
+    lut = {
+        0:(0,0,0),
+        1:(255,255,0),   # yellow
+        2:(0,255,255),   # cyan
+        3:(255,0,0),     # blue
+        4:(0,0,255),     # red
+    }
+    h,w = cls_mask.shape
+    rgb = np.zeros((h,w,3), np.uint8)
+    for k,v in lut.items():
+        rgb[cls_mask==k] = v
+    return rgb
+
+# --------------- LOAD FRAMES --------------------
+print(">>> Checking input paths...")
+print("INPUT_VIDEO =", INPUT_VIDEO)
+print("INPUT_DIR   =", INPUT_DIR)
+
+if INPUT_VIDEO:
+    import os
+    if os.path.exists(INPUT_VIDEO):
+        print(f"✅ Found video file: {INPUT_VIDEO}")
+    else:
+        print(f"❌ Video file not found: {INPUT_VIDEO}")
+
+if INPUT_DIR:
+    if os.path.exists(INPUT_DIR):
+        print(f"✅ Found directory: {INPUT_DIR}")
+        print("   Contents:", os.listdir(INPUT_DIR)[:10])  # show first 10 files
+    else:
+        print(f"❌ Directory not found: {INPUT_DIR}")
+
+frames = read_frames(INPUT_VIDEO, INPUT_DIR)
+print(f"First frame type: {type(frames[0]) if frames else 'No frames'}")
+print(f"First frame shape: {frames[0].shape if frames else 'N/A'}")
+print(f"✅ Number of frames read: {len(frames)}")
+nF = len(frames)
+assert nF>0, "No frames found."
+H, W = frames[0].shape[:2]
+frames = frames[:5]  # Only process first 5 frames
+nF = len(frames)
+print(f"✅ Number of frames read: {nF}")
+t_fix = nF // 2
+fix_window = (int((0.5 - FIX_MARGIN/2)*nF), int((0.5 + FIX_MARGIN/2)*nF))
+
+# --------------- LOAD MODEL ---------------------
+if use_sam:
+    print("Using Cellpose-SAM (cellpose4) …")
+    model = CellposeSAM(gpu=False, model_type=MODEL_TYPE_SAM)
+else:
+    print("Using Cellpose v4 …")
+    
+    from cellpose import models
+    model = models.CellposeModel(  # Make sure it's CellposeModel, not Cellpose
+        gpu=False,
+        model_type=MODEL_TYPE_V3
+    )
+
+# --------------- SEGMENT ------------------------
+all_masks = []
+all_gray  = []
+start_time = time()
+
+for i in tqdm(range(nF), desc="Segmenting"):
+    img = frames[i]
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+
+    if use_sam:
+        outputs = model.eval(
+            [img], 
+            channels=CHANNELS,
+            diameter=DIAMETER,
+            flow_threshold=FLOW_THRESH,
+            mask_threshold=MASK_THRESH,
+            invert=INVERT
+        )
+        masks = outputs[0][0]  # SAM returns (masks, flows, styles)
+    else:
+        outputs = model.eval(
+            [img], 
+            channels=CHANNELS,
+            diameter=DIAMETER,
+            flow_threshold=FLOW_THRESH,
+            cellprob_threshold=MASK_THRESH,
+            invert=INVERT
+        )
+        # For v4, outputs[0] is a list of masks - get first element
+        masks = outputs[0][0]  # Get first mask from the list
+    
+    # Handle case where no masks were found
+    if masks is None:
+        masks = np.zeros((H,W), np.int32)
+
+    # Post-processing
+    if masks.max() > 0:
+        lab = label(masks > 0)
+        lab = remove_small_objects(lab, MIN_OBJ_AREA)
+        masks = lab.astype(np.int32)
+
+    all_masks.append(masks)
+    all_gray.append(gray)
+    print(f"Frame {i}: Found {masks.max()} objects")
+    
+    # Save debug image
+    if masks.max() > 0:
+        cv2.imwrite(os.path.join(OUT_DIR, f"mask_debug_{i:03d}.png"), 
+                    (masks > 0).astype(np.uint8)*255)
+    
+    # Time estimation after 3 frames
+    if i == 2:
+        elapsed = time() - start_time
+        est_total = elapsed / 3 * nF
+        print(f"Estimated total time: {est_total/60:.1f} minutes")
+# ------ PRE-FIX INTENSITY BASELINE --------------
+pre_fix_means = []
+for i in range(0, t_fix):
+    m = all_masks[i]; g = all_gray[i]
+    if m.max()==0: continue
+    pre_fix_means.append(np.mean(g[m>0]))
+pre_fix_mean = float(np.mean(pre_fix_means)) if len(pre_fix_means)>0 else 0.0
+
+# --------------- CLASSIFY + WRITE ---------------
+perframe_rows = []
+
+fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+vw_mask = cv2.VideoWriter(os.path.join(OUT_DIR,'classes_mask.avi'), fourcc, FPS, (W,H))
+vw_overlay = cv2.VideoWriter(os.path.join(OUT_DIR,'overlay.avi'), fourcc, FPS, (W,H))
+
+print(f"Mask writer ready: {vw_mask.isOpened()}")
+print(f"Overlay writer ready: {vw_overlay.isOpened()}")
+if not vw_mask.isOpened() or not vw_overlay.isOpened():
+    print("⚠️ Video writers failed to open! Trying different codec...")
+    fourcc = cv2.VideoWriter_fourcc(*'DIVX')  # Try alternative codec
+    vw_mask = cv2.VideoWriter(os.path.join(OUT_DIR,'classes_mask.avi'), fourcc, FPS, (W,H))
+    vw_overlay = cv2.VideoWriter(os.path.join(OUT_DIR,'overlay.avi'), fourcc, FPS, (W,H))
+for i in tqdm(range(nF), desc="Classifying & writing"):
+    mask = all_masks[i]
+    gray = all_gray[i]
+    cls_mask = np.zeros_like(mask, np.uint8)
+
+    if mask.max()>0:
+        df = compute_props(mask, gray)
+
+        is_fragment = (df['area'] <= FRAGMENT_MAX_AREA) | (df['solidity'] < 0.8) | (df['circularity'] < 0.5)
+        is_circular = (df['circularity'] >= CIRCULARITY_MIN)
+
+        frame_mean = np.mean(gray[mask>0]) if mask.max()>0 else pre_fix_mean
+        intensity_change = 0.0 if pre_fix_mean==0 else abs(frame_mean - pre_fix_mean)/max(1.0, pre_fix_mean)
+
+        for idx, row in df.iterrows():
+            lbl = int(row['label'])
+            if is_fragment.loc[idx]:
+                cls = 4
+            else:
+                if i < t_fix and is_circular.loc[idx]:
+                    cls = 1
+                elif fix_window[0] <= i <= fix_window[1] and is_circular.loc[idx]:
+                    cls = 2
+                elif i > t_fix and is_circular.loc[idx] and intensity_change >= INTENSITY_DELTA:
+                    cls = 3
+                else:
+                    cls = 1 if i < t_fix else 3
+            cls_mask[mask==lbl] = cls
+
+        # per-frame metrics
+        for c in [1,2,3,4]:
+            labs_in_c = np.unique(mask[(cls_mask==c) & (mask>0)])
+            if len(labs_in_c)==0:
+                perframe_rows.append({'frame': i, 'class': c, 'count': 0, 'avg_area_px': 0.0, 'avg_intensity': 0.0})
+                continue
+
+            # collect stats per object in class c
+            areas, means = [], []
+            for lab_id in labs_in_c:
+                pix = (mask==lab_id)
+                areas.append(int(pix.sum()))
+                means.append(float(np.mean(gray[pix])))
+            perframe_rows.append({
+                'frame': i, 'class': c,
+                'count': int(len(labs_in_c)),
+                'avg_area_px': float(np.mean(areas)) if len(areas)>0 else 0.0,
+                'avg_intensity': float(np.mean(means)) if len(means)>0 else 0.0
+            })
+
+    # write videos
+    color_mask = colorize_classes(cls_mask)
+    vw_mask.write(color_mask[...,::-1])  # RGB->BGR
+    overlay = frames[i].copy()
+    overlay = cv2.addWeighted(overlay, 1.0, color_mask, 0.35, 0)
+    vw_overlay.write(overlay[...,::-1])
+
+vw_mask.release()
+vw_overlay.release()
+
+# ---------------- SAVE TABLE --------------------
+df_out = pd.DataFrame(perframe_rows)
+df_out.to_csv(os.path.join(OUT_DIR,'per_frame_metrics.csv'), index=False)
+
+# --------- SEEDING EFFICIENCY (simple) ----------
+# Define seeding efficiency on the first frame (frame 0) as:
+#   (# class-1 "seed" cells) / (total objects in frame 0 excluding fragments)
+df0 = df_out[df_out['frame']==0]
+seeds = int(df0.loc[df0['class']==1, 'count'].sum())
+nonfrag_total = int(df0[df0['class'].isin([1,2,3])]['count'].sum())
+seeding_eff = (seeds / nonfrag_total) if nonfrag_total>0 else 0.0
+
+with open(os.path.join(OUT_DIR,'seeding_efficiency.txt'), 'w') as f:
+    f.write(f"Seeding efficiency (frame 0) = {seeding_eff:.4f}\n")
+    f.write(f"seeds={seeds}, non_frag_total={nonfrag_total}\n")
+
+print("Done. Files saved in:", OUT_DIR)
